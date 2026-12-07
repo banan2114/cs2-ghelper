@@ -1,5 +1,5 @@
 -- @name: Grenade Helper
--- @version: 1.0.0
+-- @version: 1.0.1
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -95,7 +95,7 @@ end):visible(function() return selected ~= nil and #aimed_here > 1 end)
 -- The script manager loads files from this directory. Change this path if it is installed elsewhere.
 local auto_update
 -- >>> updater core
-local UPDATE_VERSION = "1.0.0"
+local UPDATE_VERSION = "1.0.1"
 local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
 local UPDATE_BASE = "https://github.com/banan2114/cs2-ghelper/raw/refs/heads/main/"
 local UPDATE_INTERVAL = 6 * 60 * 60
@@ -1291,33 +1291,36 @@ local function bezier_progress(t)
 end
 
 local function ease_aim(cmd, target, state)
-    local current = cmd:get_viewangles()
     local now, setting = globals.realtime(), smoothing:get()
-    local d_pitch, d_yaw = target.x - current.x, wrap_angle(target.y - current.y)
-    local distance = math.sqrt(d_pitch * d_pitch + d_yaw * d_yaw)
     if setting <= 0 then
         cmd:set_viewangles(vector(target.x, wrap_angle(target.y), 0))
         return nil, true
     end
 
-    -- Restart from the actual view if the target/settings change or the player
-    -- significantly moves the view away from the last commanded angle.
+    -- The input command can lag behind the angle set on the previous tick.
+    -- Restart only for a new target/setting, not for a mismatch with that input.
     if not state or state.target_pitch ~= target.x or wrap_angle(state.target_yaw - target.y) ~= 0
-            or state.setting ~= setting or now < state.start_time
-            or angle_delta(current, state.last) > 1 then
+            or state.setting ~= setting or now < state.last_time then
+        local current = cmd:get_viewangles()
+        local d_pitch, d_yaw = target.x - current.x, wrap_angle(target.y - current.y)
+        local distance = math.sqrt(d_pitch * d_pitch + d_yaw * d_yaw)
         local strength = math.min(math.max(setting / 100, 0), 1)
-        local duration = 0.08 + 0.32 * strength + distance / 180 * (0.15 + 1.85 * strength)
+        local max_speed = 240 - 160 * strength -- degrees per second at the curve's fastest point
+        local duration = 0.12 + 0.4 * strength + 1.5 * distance / max_speed
         state = { start_pitch = current.x, start_yaw = current.y, pitch_delta = d_pitch, yaw_delta = d_yaw,
-            target_pitch = target.x, target_yaw = target.y, setting = setting, start_time = now,
-            duration = duration, last = vector(current.x, current.y, 0) }
+            target_pitch = target.x, target_yaw = target.y, setting = setting, last_time = now,
+            duration = duration, elapsed = 0 }
     end
-    local t = math.min(math.max((now - state.start_time) / state.duration, 0), 1)
+    -- A hitch must not skip a large part of the curve and snap the view.
+    local dt = math.min(math.max(now - state.last_time, 0), 0.05)
+    state.elapsed = state.elapsed + dt
+    state.last_time = now
+    local t = math.min(state.elapsed / state.duration, 1)
     local progress = bezier_progress(t)
     local angle = vector(state.start_pitch + state.pitch_delta * progress,
         wrap_angle(state.start_yaw + state.yaw_delta * progress), 0)
     if t >= 1 then angle = vector(target.x, wrap_angle(target.y), 0) end
     cmd:set_viewangles(angle)
-    state.last = angle
     return state, t >= 1
 end
 
@@ -1384,7 +1387,8 @@ events.create_move:set(function(cmd)
 
     if walk_toward(cmd, me, origin, walk_target.pos) then
         walk_target.aim = ease_aim(cmd, walk_target.angles, walk_target.aim)
-    else
+    elseif (walk_target.pos - origin):length2d() > 3
+            or math.abs(walk_target.pos.z - origin.z) > POSITION_HEIGHT_TOLERANCE then
         walk_target.aim = nil
     end
 end)
