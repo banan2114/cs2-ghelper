@@ -1,5 +1,5 @@
 -- @name: Grenade Helper
--- @version: 1.0.3
+-- @version: 1.0.4
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -97,12 +97,14 @@ end):visible(function() return selected ~= nil and #aimed_here > 1 end)
 -- The script manager loads files from this directory. Change this path if it is installed elsewhere.
 local auto_update
 -- >>> updater core
-local UPDATE_VERSION = "1.0.3"
+local UPDATE_VERSION = "1.0.4"
 local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
 local UPDATE_BASE = "https://github.com/banan2114/cs2-ghelper/raw/refs/heads/main/"
 local UPDATE_INTERVAL = 6 * 60 * 60
 local UPDATE_MAX_SIZE = 256 * 1024
 local update_pending, update_installed, update_last = false, false, nil
+local update_generation, update_phase, update_phase_start = 0, nil, nil
+local UPDATE_PHASE_TIMEOUT = 30
 
 local function update_version(value)
     if type(value) ~= "string" or #value > 32 then return nil end
@@ -177,29 +179,57 @@ local function update_install(body, expected, original)
     return true
 end
 
+-- HTTP completion normally arrives on the render thread. If it never arrives,
+-- release the UI state and ignore any late callback from that request.
+local function update_expire(now)
+    if update_pending and update_phase_start and now - update_phase_start >= UPDATE_PHASE_TIMEOUT then
+        local phase = update_phase
+        update_pending, update_phase, update_phase_start = false, nil, nil
+        update_generation = update_generation + 1
+        client.notify("Grenade helper", "Update: " .. phase .. " timed out. Check network and retry.", "warning")
+        return true
+    end
+    return false
+end
+
 local function update_check(manual)
+    local now = globals.realtime()
+    update_expire(now)
     if update_pending then
-        if manual then client.notify("Grenade helper", "Update check is already in progress.", "info") end
+        if manual then
+            local remaining = math.max(0, math.ceil(UPDATE_PHASE_TIMEOUT - (now - update_phase_start)))
+            client.notify("Grenade helper", "Update: waiting for " .. update_phase .. " (up to " .. remaining .. "s).", "info")
+        end
         return
     end
     if update_installed then
         if manual then client.notify("Grenade helper", "Update installed; reload the script to apply it.", "info") end
         return
     end
-    update_last = globals.realtime()
+    update_last = now
     if not http or type(http.get) ~= "function" then
         client.notify("Grenade helper", "Update check failed: HTTP API unavailable.", "warning")
         return
     end
     client.notify("Grenade helper", "Checking for updates (installed " .. UPDATE_VERSION .. ").", "info")
-    update_pending = true
+    update_generation = update_generation + 1
+    local generation = update_generation
+    update_pending, update_phase, update_phase_start = true, "version check", now
+    local function current(phase)
+        if update_generation == generation then update_expire(globals.realtime()) end
+        return update_pending and update_generation == generation and update_phase == phase
+    end
+    local function clear()
+        update_pending, update_phase, update_phase_start = false, nil, nil
+    end
     local function failure(message)
-        update_pending = false
+        clear()
         client.notify("Grenade helper", "Update: " .. message, "warning")
     end
     local function allowed() return manual or auto_update:get() end
     local id, err = http.get(UPDATE_BASE .. "version.txt", function(response)
-        if not allowed() then update_pending = false; return end
+        if not current("version check") then return end
+        if not allowed() then clear(); return end
         if not response or not response.ok or response.status ~= 200 then
             failure("version check failed (" .. tostring(response and (response.error or response.status) or "no response") .. ").")
             return
@@ -207,7 +237,7 @@ local function update_check(manual)
         local version = type(response.body) == "string" and response.body:match("^%s*(%d+%.%d+%.%d+)%s*$")
         if not version or not update_version(version) then failure("invalid version file."); return end
         if not update_is_newer(version, UPDATE_VERSION) then
-            update_pending = false
+            clear()
             client.notify("Grenade helper", "Update check complete: installed " .. UPDATE_VERSION
                 .. ", latest " .. version .. ".", "info")
             return
@@ -218,29 +248,35 @@ local function update_check(manual)
             return
         end
         client.notify("Grenade helper", "Update " .. version .. " found; downloading.", "info")
+        update_phase, update_phase_start = "script download", globals.realtime()
         local download_id, download_error = http.get(UPDATE_BASE .. "grenade_helper.lua", function(download)
-            if not allowed() then update_pending = false; return end
+            if not current("script download") then return end
+            if not allowed() then clear(); return end
             if not download or not download.ok or download.status ~= 200 then
                 failure("download failed (" .. tostring(download and (download.error or download.status) or "no response") .. ").")
                 return
             end
             local ok, reason = update_install(download.body, version, original)
             if not ok then failure(reason); return end
-            update_pending, update_installed = false, true
+            clear()
+            update_installed = true
             client.notify("Grenade helper", "Updated to " .. version .. ". Reload the script to apply.", "info")
         end, { timeout_ms = 5000 })
-        if not download_id then failure("download not queued: " .. tostring(download_error)) end
+        if not download_id and current("script download") then failure("download not queued: " .. tostring(download_error)) end
     end, { timeout_ms = 5000 })
-    if not id then failure("check not queued: " .. tostring(err)) end
+    if not id and current("version check") then failure("check not queued: " .. tostring(err)) end
 end
+
 -- <<< updater core
 
 local updates = ui.group("Updates", 2)
 auto_update = updates:switch("Automatic updates", true)
 updates:button("Check for updates", function() update_check(true) end)
 events.render:set(function()
+    local now = globals.realtime()
+    update_expire(now)
     if auto_update:get() and not update_pending and not update_installed
-            and (not update_last or globals.realtime() - update_last >= UPDATE_INTERVAL) then
+            and (not update_last or now - update_last >= UPDATE_INTERVAL) then
         update_check(false)
     end
 end)
