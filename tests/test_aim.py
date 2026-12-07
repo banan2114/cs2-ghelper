@@ -12,7 +12,8 @@ class AimTests(unittest.TestCase):
     def setUp(self):
         lua = LuaRuntime(unpack_returned_tuples=True)
         self.api = lua.execute('''
-            local clock, setting = 0, 50
+            local clock, setting, humanized = 0, 50, true
+            local humanizer = {get=function() return humanized end}
             local globals = {realtime=function() return clock end}
             local smoothing = {get=function() return setting end}
             local function vector(x,y,z) return {x=x,y=y,z=z} end
@@ -29,7 +30,7 @@ class AimTests(unittest.TestCase):
             local state
             return {
                 progress=bezier_progress,
-                reset=function(x,y,s) clock=0; setting=s; state=nil; cmd.angles=vector(x,y,0) end,
+                reset=function(x,y,s) clock=0; setting=s; humanized=true; state=nil; cmd.angles=vector(x,y,0) end,
                 step=function(now,x,y)
                     clock=now
                     local finished
@@ -38,6 +39,7 @@ class AimTests(unittest.TestCase):
                 end,
                 manual=function(x,y) cmd.angles=vector(x,y,0) end,
                 setting=function(s) setting=s end,
+                humanizer=function(v) humanized=v end,
                 duration=function() return state and state.duration end,
             }
         ''')
@@ -58,8 +60,8 @@ class AimTests(unittest.TestCase):
         duration = self.api['duration']()
         for i in range(1, 21):
             pitch, yaw, finished = self.api['step'](duration * i / 40, 20, -179)
-        self.assertAlmostEqual(pitch, 10)
-        self.assertAlmostEqual(yaw, -180)
+        self.assertLess(abs(pitch - 10), 1)
+        self.assertLess(abs(abs(yaw) - 180), 1)
         self.assertFalse(finished)
         for i in range(21, 41):
             pitch, yaw, finished = self.api['step'](duration * i / 40, 20, -179)
@@ -83,9 +85,10 @@ class AimTests(unittest.TestCase):
                 t += step
             end = self.api['step'](duration + 1e-8, 20, 100)
             return mid, end
-        for result in (simulate(1 / 64), simulate(1 / 128), simulate(1 / 30)):
-            self.assertAlmostEqual(result[0][0], 10)
-            self.assertAlmostEqual(result[0][1], 50)
+        results = [simulate(1 / 64), simulate(1 / 128), simulate(1 / 30)]
+        for result in results:
+            self.assertAlmostEqual(result[0][0], results[0][0][0])
+            self.assertAlmostEqual(result[0][1], results[0][0][1])
             self.assertEqual(result[1], (20, 100, True))
 
     def test_instant_retarget_and_manual_interruption(self):
@@ -121,6 +124,36 @@ class AimTests(unittest.TestCase):
         self.assertTrue(finished)
         self.assertAlmostEqual(last, 170)
         self.assertAlmostEqual(self.api['duration'](), duration)
+
+    def test_humanizer_toggle_and_curved_path(self):
+        self.api['reset'](0, 0, 50)
+        self.api['step'](0, 0, 90)
+        duration = self.api['duration']()
+        for i in range(1, 41):
+            pitch, yaw, finished = self.api['step'](duration * i / 80, 0, 90)
+        self.assertGreater(abs(pitch), 0.1)
+        self.assertAlmostEqual(yaw, 45)
+        self.assertFalse(finished)
+        self.api['humanizer'](False)
+        self.assertEqual(self.api['step'](duration / 2 + 0.01, 0, 90), (0, 90, True))
+        self.api['humanizer'](True)
+        self.assertEqual(self.api['step'](duration / 2 + 0.02, 0, 120), (0, 90, False))
+
+    def test_near_vertical_limit_and_same_target(self):
+        self.api['reset'](88.95, 0, 50)
+        self.api['step'](0, 88.99, 90)
+        duration = self.api['duration']()
+        for i in range(1, 101):
+            pitch, yaw, finished = self.api['step'](duration * i / 100, 88.99, 90)
+            self.assertLessEqual(abs(pitch), 89)
+        self.assertTrue(finished)
+        self.api['reset'](20, 10, 50)
+        self.api['step'](0, 20, 10)
+        duration = self.api['duration']()
+        for i in range(1, 21):
+            pitch, yaw, finished = self.api['step'](duration * i / 20, 20, 10)
+        self.assertTrue(finished)
+        self.assertEqual((pitch, yaw), (20, 10))
 
     def test_long_hitch_does_not_skip_to_end(self):
         self.api['reset'](0, 0, 50)
