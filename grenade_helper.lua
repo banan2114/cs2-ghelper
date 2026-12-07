@@ -1,4 +1,5 @@
 -- @name: Grenade Helper
+-- @version: 1.0.0
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -33,6 +34,7 @@ local walk_distance = keys_group:slider_int("Reach", 100, 2000, 600, "%d units")
 walk_distance:tooltip("How far away a lineup can be for the keys above.")
 
 local selected = nil -- the lineup you stand on and aim at; the Lineup box edits it
+local pending_delete = nil -- confirmation applies only to this exact lineup
 local load_edit_fields -- (below)
 local aimed_here = {} -- every lineup on the spot you stand on that your aim is on (several when they overlap)
 
@@ -41,7 +43,7 @@ local rethrow = false -- "Throw again" was clicked: the next tick starts an auto
 
 local recorder = ui.group("Record", 2)
 local record = recorder:switch("Record my throws", false)
-record:tooltip("Every grenade you throw becomes a draft: where you started, where you aimed, the keys you ran with and for how long, jump, crouch, walk and which click. It's drawn where you threw it; Add saves it, Dismiss drops it.")
+record:tooltip("Records a throw as a draft with its position, aim and movement. Add or Dismiss the current draft before recording another.")
 local new_name = recorder:input("Name", "")
 new_name:tooltip("For the next lineup you add. Empty = automatic.")
 local function has_draft() return draft ~= nil end
@@ -69,18 +71,167 @@ local edit_states = lineups:multi_combo("Throw", state_names, {}):visible(when_s
 local edit_keys = lineups:multi_combo("Run-up keys", key_names, {}):visible(when_selected)
 local edit_time = lineups:slider_float("Run-up time", 0, 5, 0, "%.2f s"):visible(when_selected)
 local delete_selected
-lineups:button("Delete lineup", function() delete_selected() end):visible(when_selected)
+lineups:button("Delete lineup", function() pending_delete = selected end)
+    :visible(function() return selected ~= nil and pending_delete ~= selected end)
+lineups:button("Confirm delete", function() delete_selected() end)
+    :visible(function() return selected ~= nil and pending_delete == selected end)
+lineups:button("Cancel delete", function() pending_delete = nil end)
+    :visible(function() return selected ~= nil and pending_delete == selected end)
 -- lineups with the same spot and aim sit on top of each other: this steps through them (in the world, the one
 -- picked here is the one shown while the menu is open)
 lineups:button("Next lineup on this spot", function()
     for i, s in ipairs(aimed_here) do
         if s == selected then
             selected = aimed_here[i % #aimed_here + 1]
+            pending_delete = nil
             load_edit_fields()
             return
         end
     end
 end):visible(function() return selected ~= nil and #aimed_here > 1 end)
+
+
+-- ---- updates ----------------------------------------------------------------------------------
+-- The script manager loads files from this directory. Change this path if it is installed elsewhere.
+local auto_update
+-- >>> updater core
+local UPDATE_VERSION = "1.0.0"
+local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
+local UPDATE_BASE = "https://github.com/banan2114/cs2-ghelper/raw/refs/heads/main/"
+local UPDATE_INTERVAL = 6 * 60 * 60
+local UPDATE_MAX_SIZE = 256 * 1024
+local update_pending, update_installed, update_last = false, false, nil
+
+local function update_version(value)
+    if type(value) ~= "string" or #value > 32 then return nil end
+    local major, minor, patch = value:match("^%s*(%d+)%.(%d+)%.(%d+)%s*$")
+    if not major or #major > 6 or #minor > 6 or #patch > 6 then return nil end
+    return { tonumber(major), tonumber(minor), tonumber(patch) }
+end
+
+local function update_is_newer(remote, current)
+    local a, b = update_version(remote), update_version(current)
+    if not a or not b then return false end
+    for i = 1, 3 do
+        if a[i] ~= b[i] then return a[i] > b[i] end
+    end
+    return false
+end
+
+local function update_read(path)
+    local file = io.open(path, "rb")
+    if not file then return nil end
+    local data = file:read(UPDATE_MAX_SIZE + 1)
+    file:close()
+    if not data or #data > UPDATE_MAX_SIZE then return nil end
+    return data
+end
+
+local function update_header(body)
+    if type(body) ~= "string" or #body > UPDATE_MAX_SIZE or #body < 100 then return nil end
+    if not body:match("^%-%- @name: Grenade Helper\r?\n") then return nil end
+    return body:match("^%-%- @name: Grenade Helper\r?\n%-%- @version: ([%d%.]+)\r?\n")
+end
+
+local function update_install(body, expected, original)
+    if update_header(body) ~= expected or body:match('local UPDATE_VERSION = "([%d%.]+)"') ~= expected then
+        return false, "Downloaded script has an unexpected version."
+    end
+    -- Compile only; never execute the HTTP response in the running Lua state.
+    local compile = loadstring or load
+    local chunk, err = compile(body, "@grenade_helper_update")
+    if not chunk then return false, "Downloaded script is invalid: " .. tostring(err) end
+    if update_read(UPDATE_PATH) ~= original then return false, "Installed script changed during download." end
+    local temp, backup = UPDATE_PATH .. ".update.tmp", UPDATE_PATH .. ".update.bak"
+    local existing = io.open(temp, "rb")
+    if existing then
+        existing:close()
+        return false, "An update temporary file already exists; inspect it before retrying."
+    end
+    local file = io.open(temp, "wb")
+    if not file then return false, "Cannot write " .. temp end
+    local written, closed = file:write(body), file:close()
+    if not written or not closed then
+        os.remove(temp)
+        return false, "Cannot finish writing " .. temp
+    end
+    -- Windows rename does not replace an existing file.
+    local old_backup = io.open(backup, "rb")
+    if old_backup then
+        old_backup:close()
+        local removed, reason = os.remove(backup)
+        if not removed then os.remove(temp); return false, "Cannot replace backup: " .. tostring(reason) end
+    end
+    local moved, reason = os.rename(UPDATE_PATH, backup)
+    if not moved then os.remove(temp); return false, "Cannot back up script: " .. tostring(reason) end
+    local installed, install_error = os.rename(temp, UPDATE_PATH)
+    if not installed then
+        local restored = os.rename(backup, UPDATE_PATH)
+        if not restored then
+            return false, "Cannot install or restore script; recover " .. backup .. " manually."
+        end
+        return false, "Cannot install update: " .. tostring(install_error)
+    end
+    return true
+end
+
+local function update_check(manual)
+    if update_pending or update_installed then return end
+    update_last = globals.realtime()
+    if not http or type(http.get) ~= "function" then
+        if manual then client.notify("Grenade helper", "HTTP API unavailable.", "warning") end
+        return
+    end
+    update_pending = true
+    local function failure(message)
+        update_pending = false
+        client.notify("Grenade helper", "Update: " .. message, "warning")
+    end
+    local function allowed() return manual or auto_update:get() end
+    local id, err = http.get(UPDATE_BASE .. "version.txt", function(response)
+        if not allowed() then update_pending = false; return end
+        if not response or not response.ok or response.status ~= 200 then
+            failure("version check failed (" .. tostring(response and (response.error or response.status) or "no response") .. ").")
+            return
+        end
+        local version = type(response.body) == "string" and response.body:match("^%s*(%d+%.%d+%.%d+)%s*$")
+        if not version or not update_version(version) then failure("invalid version file."); return end
+        if not update_is_newer(version, UPDATE_VERSION) then
+            update_pending = false
+            if manual then client.notify("Grenade helper", "No newer version found.", "info") end
+            return
+        end
+        local original = update_read(UPDATE_PATH)
+        if not original or update_header(original) ~= UPDATE_VERSION then
+            failure("installed script missing or modified; check " .. UPDATE_PATH .. ".")
+            return
+        end
+        local download_id, download_error = http.get(UPDATE_BASE .. "grenade_helper.lua", function(download)
+            if not allowed() then update_pending = false; return end
+            if not download or not download.ok or download.status ~= 200 then
+                failure("download failed (" .. tostring(download and (download.error or download.status) or "no response") .. ").")
+                return
+            end
+            local ok, reason = update_install(download.body, version, original)
+            if not ok then failure(reason); return end
+            update_pending, update_installed = false, true
+            client.notify("Grenade helper", "Updated to " .. version .. ". Reload the script to apply.", "info")
+        end, { timeout_ms = 5000 })
+        if not download_id then failure("download not queued: " .. tostring(download_error)) end
+    end, { timeout_ms = 5000 })
+    if not id then failure("check not queued: " .. tostring(err)) end
+end
+-- <<< updater core
+
+local updates = ui.group("Updates", 2)
+auto_update = updates:switch("Automatic updates", true)
+updates:button("Check for updates", function() update_check(true) end)
+events.render:set(function()
+    if auto_update:get() and not update_pending and not update_installed
+            and (not update_last or globals.realtime() - update_last >= UPDATE_INTERVAL) then
+        update_check(false)
+    end
+end)
 
 -- ---- spots ------------------------------------------------------------------------------------
 
@@ -162,6 +313,19 @@ local function keys_list(mask)
         if bit.band(mask or 0, KEY_BITS[name]) ~= 0 then list[#list + 1] = name end
     end
     return list
+end
+
+-- Reject ambiguous combinations rather than silently choosing one interpretation.
+local function throw_conflict(states)
+    if states.Run and states.Walk then return "Choose Run or Walk, not both." end
+    local clicks = (states["Left click"] and 1 or 0) + (states["Right click"] and 1 or 0)
+        + (states["Both clicks"] and 1 or 0)
+    if clicks > 1 then return "Choose only one click option." end
+end
+
+local function keys_conflict(mask)
+    if bit.band(mask, 3) == 3 then return "Forward and Back cannot be combined." end
+    if bit.band(mask, 12) == 12 then return "Left and Right cannot be combined." end
 end
 
 local function has_move(s)
@@ -309,7 +473,7 @@ local function decode_text(data)
     for line in data:gmatch("[^\r\n]+") do
         local map, grenade, x, y, z, pitch, yaw, throw, name =
             line:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|(.*)$")
-        if map and tonumber(x) then
+        if map and tonumber(x) and tonumber(y) and tonumber(z) and tonumber(pitch) and tonumber(yaw) then
             list[#list + 1] = {
                 map = map,
                 grenade = grenade,
@@ -328,34 +492,97 @@ end
 -- <<< storage core
 
 local function read_file(path)
-    local file = io.open(path, "rb")
-    if not file then return nil end
-    local data = file:read("*a")
+    local file, reason, code = io.open(path, "rb")
+    if not file then return nil, reason, code end
+    local data, read_error = file:read("*a")
     file:close()
-    return data
+    return data, read_error
 end
+
+-- Keep a failed load from turning the next edit into an empty replacement database.
+local storage_blocked = false
 
 local function save_spots()
     spots_version = spots_version + 1
-    local file = io.open(spots_file, "wb")
-    if not file or not file:write(encode_spots(spots)) then
-        if file then file:close() end
-        client.notify("Grenade helper", "Couldn't write " .. spots_file, "error")
-        return
+    if storage_blocked then
+        client.notify("Grenade helper", "Saving blocked: restore or move the unreadable database first.", "error")
+        return false
     end
-    file:close()
+
+    local ok, data = pcall(encode_spots, spots)
+    if not ok then
+        client.notify("Grenade helper", "Couldn't encode lineups: " .. tostring(data), "error")
+        return false
+    end
+    local temp, backup = spots_file .. ".tmp", spots_file .. ".bak"
+    -- Do not overwrite the only backup if the primary disappears during a session.
+    local previous, open_error, open_code = io.open(spots_file, "rb")
+    if previous then
+        previous:close()
+    elseif open_code ~= 2 then
+        client.notify("Grenade helper", "Couldn't check database: " .. tostring(open_error), "error")
+        return false
+    else
+        local existing_backup, _, backup_code = io.open(backup, "rb")
+        if existing_backup then existing_backup:close() end
+        if existing_backup or backup_code ~= 2 then
+            storage_blocked = true
+            client.notify("Grenade helper", "Database missing; restore or move its backup before saving.", "error")
+            return false
+        end
+    end
+    local file = io.open(temp, "wb")
+    if not file then
+        client.notify("Grenade helper", "Couldn't write " .. temp, "error")
+        return false
+    end
+    local written = file:write(data)
+    local closed = file:close()
+    if not written or not closed then
+        os.remove(temp)
+        client.notify("Grenade helper", "Couldn't finish writing " .. temp, "error")
+        return false
+    end
+
+    -- Windows cannot rename over an existing file. Move the old database aside first,
+    -- and restore it if installing the new one fails.
+    if previous then
+        os.remove(backup)
+        local moved, reason = os.rename(spots_file, backup)
+        if not moved then
+            os.remove(temp)
+            client.notify("Grenade helper", "Couldn't back up lineups: " .. tostring(reason), "error")
+            return false
+        end
+    end
+    local installed, reason = os.rename(temp, spots_file)
+    if not installed then
+        if previous then
+            local restored = os.rename(backup, spots_file)
+            if not restored then storage_blocked = true end
+        end
+        client.notify("Grenade helper", "Couldn't replace database: " .. tostring(reason), "error")
+        return false
+    end
+    return true
 end
 
 local function load_spots()
     spots = {}
     spots_version = spots_version + 1
-    local data = read_file(spots_file)
+    local data, read_error, read_code = read_file(spots_file)
+    if not data and read_code ~= 2 then
+        storage_blocked = true
+        client.notify("Grenade helper", "Couldn't read database; saving blocked: " .. tostring(read_error), "error")
+        return
+    end
     if data then
         local list, reason = decode_spots(data)
         if list then
             spots = list
             return
         end
+        storage_blocked = true
         local backup = spots_file .. ".corrupt"
         local copy = io.open(backup, "wb")
         if copy then
@@ -363,6 +590,24 @@ local function load_spots()
             copy:close()
         end
         print("Grenade helper: can't read " .. spots_file .. " (" .. reason .. ")")
+        client.notify("Grenade helper", "Database unreadable; saving blocked. Check " .. spots_file, "error")
+        return
+    end
+
+    -- A missing primary with a backup can be an interrupted replacement. Do not
+    -- start a new database and overwrite the only surviving copy.
+    local backup_data, backup_error, backup_code = read_file(spots_file .. ".bak")
+    if backup_data or backup_code ~= 2 then
+        storage_blocked = true
+        client.notify("Grenade helper", "Database missing; check and restore " .. spots_file .. ".bak before saving.", "error")
+        return
+    end
+
+    -- An interrupted first save can leave the temporary file as the only copy.
+    local temp_data, _, temp_code = read_file(spots_file .. ".tmp")
+    if temp_data or temp_code ~= 2 then
+        storage_blocked = true
+        client.notify("Grenade helper", "Database missing; check " .. spots_file .. ".tmp before saving.", "error")
         return
     end
 
@@ -461,21 +706,21 @@ local function get_groups(map)
     return groups_by_map[map] or NO_GROUPS
 end
 
+-- Groups are rebuilt when spots_version changes, so their filtered lists can be
+-- reused until then. These lists are read-only to callers.
 local function matching_spots(g, holding, all)
-    local list = {}
-    for _, s in ipairs(g.spots) do
-        if all or s.grenade == holding then list[#list + 1] = s end
+    if all then return g.spots end
+    if not holding then return NO_GROUPS end
+    if not g.by_grenade then g.by_grenade = {} end
+    local list = g.by_grenade[holding]
+    if not list then
+        list = {}
+        for _, s in ipairs(g.spots) do
+            if s.grenade == holding then list[#list + 1] = s end
+        end
+        g.by_grenade[holding] = list
     end
     return list
-end
-
-local function best_lineup(list, holding, view)
-    local best, best_key
-    for _, s in ipairs(list) do
-        local key = (s.grenade == holding and 0 or 1000) + angle_delta(view, s.angles)
-        if not best_key or key < best_key then best, best_key = s, key end
-    end
-    return best
 end
 
 local function position_name(list)
@@ -495,10 +740,16 @@ local function add_spot(s)
     s.map = engine.get_level_name_short()
     s.position = s.position or ""
     spots[#spots + 1] = s
-    save_spots()
+    if not save_spots() then
+        -- Keep the draft for retry and avoid duplicates if saving later succeeds.
+        table.remove(spots, #spots)
+        spots_version = spots_version + 1
+        return false
+    end
     new_name:set("")
     local how = { states_label(s.throw), move_label(s) }
     client.notify("Grenade helper", "Saved " .. s.name .. " (" .. table.concat(how, ", ") .. ").", "success")
+    return true
 end
 
 function save_here()
@@ -546,8 +797,26 @@ end
 
 edit_name:on_change(edited(function(s, v) if v ~= "" then s.name = v end end))
 edit_grenade:on_change(edited(function(s, v) s.grenade = v end))
-edit_states:on_change(edited(function(s, v) s.throw = states_text(v) end))
-edit_keys:on_change(edited(function(s, v) s.keys = keys_mask(v) end))
+local function validated_edit(control, validate, old_value, apply)
+    control:on_change(function(self)
+        if loading_fields or not selected then return end
+        local value = self:get()
+        local reason = validate(value)
+        if reason then
+            loading_fields = true
+            self:set(old_value(selected))
+            loading_fields = false
+            client.notify("Grenade helper", reason, "warning")
+            return
+        end
+        edited(apply)(self)
+    end)
+end
+
+validated_edit(edit_states, function(v) return throw_conflict(parse_states(states_text(v))) end,
+    function(s) return states_list(parse_states(s.throw)) end, function(s, v) s.throw = states_text(v) end)
+validated_edit(edit_keys, function(v) return keys_conflict(keys_mask(v)) end,
+    function(s) return keys_list(s.keys) end, function(s, v) s.keys = keys_mask(v) end)
 edit_time:on_change(edited(function(s, v) s.move_time = v end))
 
 events.render:set(function()
@@ -558,17 +827,22 @@ events.render:set(function()
 end)
 
 function delete_selected()
-    if not selected then return end
+    if not selected or pending_delete ~= selected then return end
+    local target = selected
+    pending_delete = nil
     for i, s in ipairs(spots) do
-        if s == selected then
+        if s == target then
             table.remove(spots, i)
-            break
+            if not save_spots() then
+                table.insert(spots, i, s)
+                spots_version = spots_version + 1
+                return
+            end
+            selected = nil
+            client.notify("Grenade helper", "Deleted " .. target.name .. ".", "info")
+            return
         end
     end
-    local name = selected.name
-    selected = nil
-    save_spots()
-    client.notify("Grenade helper", "Deleted " .. name .. ".", "info")
 end
 
 -- ---- rendering & fonts (Pixel Font configuration) -------------------------------------------
@@ -593,15 +867,38 @@ local function approach(current, target, speed)
     return current + (target - current) * (1 - math.exp(-speed * globals.frametime()))
 end
 
+-- Widths are stable for the fixed fonts. Bound the cache because labels also
+-- contain changing distances and the run cue contains a timer.
+local width_cache, width_cache_size = {}, 0
+local WIDTH_CACHE_LIMIT = 2048
 local function text_width(text, f)
-    return render.measure_text(text, f).x
+    local font_cache = width_cache[f]
+    if font_cache and font_cache[text] ~= nil then return font_cache[text] end
+    local width = render.measure_text(text, f).x
+    if width_cache_size >= WIDTH_CACHE_LIMIT then
+        width_cache, width_cache_size = {}, 0
+        font_cache = nil
+    end
+    if not font_cache then
+        font_cache = {}
+        width_cache[f] = font_cache
+    end
+    font_cache[text] = width
+    width_cache_size = width_cache_size + 1
+    return width
+end
+
+-- The ring shape is constant; avoid recalculating trigonometry for every ring each frame.
+local ring_offsets = {}
+for i = 0, 31 do
+    local angle = i / 32 * math.pi * 2
+    ring_offsets[#ring_offsets + 1] = { math.cos(angle), math.sin(angle) }
 end
 
 local function ground_ring(center, radius, col, thickness, fill)
     local points = {}
-    for i = 0, 31 do
-        local angle = i / 32 * math.pi * 2
-        local screen = (center + vector(math.cos(angle) * radius, math.sin(angle) * radius, 0)):to_screen()
+    for _, offset in ipairs(ring_offsets) do
+        local screen = (center + vector(offset[1] * radius, offset[2] * radius, 0)):to_screen()
         if not screen then return false end
         points[#points + 1] = screen
     end
@@ -855,15 +1152,29 @@ local function frame()
             or #matching_spots(stand_now, holding, all) == 0) then
         stand_now = nil
     end
-    if not stand_now then
-        local best_distance = STAND_ENTER
-        for _, g in ipairs(groups) do
-            local distance = g.pos:dist(origin)
-            if distance < best_distance and #matching_spots(g, holding, all) > 0 then
-                stand_now, best_distance = g, distance
+    -- Compute distance once per group for both standing selection and rendering.
+    local entries, best_stand, best_distance = {}, nil, STAND_ENTER
+    for _, g in ipairs(groups) do
+        local distance = g.pos:dist(origin)
+        if distance < range or (not stand_now and distance < best_distance) then
+            local list = matching_spots(g, holding, all)
+            if #list > 0 then
+                if not stand_now and distance < best_distance then
+                    best_stand, best_distance = g, distance
+                end
+                if distance < range then
+                    entries[#entries + 1] = {
+                        g = g,
+                        list = list,
+                        distance = distance,
+                        fade = 1 - math.max(0, (distance - range * 0.7) / (range * 0.3)),
+                        tint = #list == 1 and tint_of(list[1]) or spot_color:get(),
+                    }
+                end
             end
         end
     end
+    if not stand_now then stand_now = best_stand end
     if stand_now ~= last_stand then
         if stand_now then
             for _, s in ipairs(stand_now.spots) do aim_state[s] = nil end
@@ -879,23 +1190,9 @@ local function frame()
     local screen = render.screen_size()
     local center = vec2(screen.x / 2, screen.y / 2)
 
-    -- what is in range, far to near
-    local entries = {}
-    for _, g in ipairs(groups) do
-        local distance = g.pos:dist(origin)
-        if distance < range then
-            local list = matching_spots(g, holding, all)
-            if #list > 0 then
-                entries[#entries + 1] = {
-                    g = g,
-                    list = list,
-                    distance = distance,
-                    fade = 1 - math.max(0, (distance - range * 0.7) / (range * 0.3)),
-                    standing = g == stand_group and stand_amt > 0.5,
-                    tint = #list == 1 and tint_of(list[1]) or spot_color:get(),
-                }
-            end
-        end
+    -- What is in range, far to near; stand_group is known after the scan.
+    for _, e in ipairs(entries) do
+        e.standing = e.g == stand_group and stand_amt > 0.5
     end
     table.sort(entries, function(a, b) return a.distance > b.distance end)
 
@@ -966,8 +1263,10 @@ end
 events.render:set(function()
     aimed_here = {}
     local aimed = frame()
+    if not ui.is_open() then pending_delete = nil end
     if not ui.is_open() and aimed ~= selected then
         selected = aimed
+        pending_delete = nil
         load_edit_fields()
     end
 end)
@@ -976,7 +1275,6 @@ end)
 
 local walk_target = nil
 local last_aim_time = nil
-local MIN_AIM_SPEED = 20
 
 local function tick_dt()
     local now = globals.realtime()
@@ -986,40 +1284,79 @@ local function tick_dt()
     return math.min(math.max(dt, 0.001), 0.05)
 end
 
-local function ease_aim(cmd, target, dt)
-    local current = cmd:get_viewangles()
-    local d_pitch, d_yaw = target.x - current.x, wrap_angle(target.y - current.y)
-    local distance = math.sqrt(d_pitch * d_pitch + d_yaw * d_yaw)
-    local speed = smooth_speed(30, 1.5)
-
-    local share = 1
-    if speed and distance >= 0.15 then
-        local step = math.max(distance * (1 - math.exp(-speed * dt)), math.min(distance, MIN_AIM_SPEED * dt))
-        share = step / distance
-    end
-    cmd:set_viewangles(vector(current.x + d_pitch * share, wrap_angle(current.y + d_yaw * share), 0))
+-- Cubic Bezier in angular space: P0=P1=start and P2=P3=target.
+-- The zero tangents at both ends give a smooth start and stop without overshoot.
+local function bezier_progress(t)
+    return 3 * (1 - t) * t * t + t * t * t
 end
 
--- the closest lineup within reach, and on its position the one nearest your aim
+local function ease_aim(cmd, target, state)
+    local current = cmd:get_viewangles()
+    local now, setting = globals.realtime(), smoothing:get()
+    local d_pitch, d_yaw = target.x - current.x, wrap_angle(target.y - current.y)
+    local distance = math.sqrt(d_pitch * d_pitch + d_yaw * d_yaw)
+    if setting <= 0 then
+        cmd:set_viewangles(vector(target.x, wrap_angle(target.y), 0))
+        return nil, true
+    end
+
+    -- Restart from the actual view if the target/settings change or the player
+    -- significantly moves the view away from the last commanded angle.
+    if not state or state.target_pitch ~= target.x or wrap_angle(state.target_yaw - target.y) ~= 0
+            or state.setting ~= setting or now < state.start_time
+            or angle_delta(current, state.last) > 1 then
+        local strength = math.min(math.max(setting / 100, 0), 1)
+        local duration = 0.08 + 0.32 * strength + distance / 180 * (0.15 + 1.85 * strength)
+        state = { start_pitch = current.x, start_yaw = current.y, pitch_delta = d_pitch, yaw_delta = d_yaw,
+            target_pitch = target.x, target_yaw = target.y, setting = setting, start_time = now,
+            duration = duration, last = vector(current.x, current.y, 0) }
+    end
+    local t = math.min(math.max((now - state.start_time) / state.duration, 0), 1)
+    local progress = bezier_progress(t)
+    local angle = vector(state.start_pitch + state.pitch_delta * progress,
+        wrap_angle(state.start_yaw + state.yaw_delta * progress), 0)
+    if t >= 1 then angle = vector(target.x, wrap_angle(target.y), 0) end
+    cmd:set_viewangles(angle)
+    state.last = angle
+    return state, t >= 1
+end
+
+-- Choose by actual lineup position, not the representative position of its group.
+-- For positions within one unit of the nearest, prefer the held grenade and aim.
 local function nearest_lineup(me, map, origin, view, all)
-    local holding, best, best_distance = held_grenade(me), nil, walk_distance:get()
+    local holding, candidates, reach = held_grenade(me), {}, walk_distance:get()
+    local nearest = reach
     for _, g in ipairs(get_groups(map)) do
-        local distance = g.pos:dist(origin)
-        if distance < best_distance then
-            local pick = best_lineup(matching_spots(g, holding, all), holding, view)
-            if pick then best, best_distance = pick, distance end
+        if g.pos:dist(origin) <= nearest + GROUP_RADIUS + 1 then
+            for _, spot in ipairs(matching_spots(g, holding, all)) do
+                local distance = spot.pos:dist(origin)
+                if distance < reach then
+                    candidates[#candidates + 1] = { spot = spot, distance = distance }
+                    if distance < nearest then nearest = distance end
+                end
+            end
+        end
+    end
+    local best, best_key
+    for _, candidate in ipairs(candidates) do
+        if candidate.distance <= nearest + 1 then
+            local spot = candidate.spot
+            local key = (spot.grenade == holding and 0 or 1000) + angle_delta(view, spot.angles)
+            if not best_key or key < best_key then best, best_key = spot, key end
         end
     end
     return best
 end
 
 -- one tick of walking onto pos; true once you're standing on it
+local POSITION_HEIGHT_TOLERANCE = 4
+
 local function walk_toward(cmd, me, origin, pos)
     local ahead = pos - (origin + me:velocity() * 0.1)
     local distance = (pos - origin):length2d()
     if distance < 1.5 and ahead:length2d() < 3 then
         cmd:walk(0, 0)
-        return true
+        return math.abs(pos.z - origin.z) <= POSITION_HEIGHT_TOLERANCE
     end
     local yaw = math.rad(math.deg(math.atan2(ahead.y, ahead.x)) - cmd:get_viewangles().y)
     local forward, side = math.cos(yaw), math.sin(yaw)
@@ -1036,7 +1373,7 @@ events.create_move:set(function(cmd)
         return
     end
     local me = entities.local_player()
-    if not me or not me:alive() then return end
+    if not me or not me:alive() then walk_target = nil; return end
 
     local map, origin = engine.get_level_name_short(), me:origin()
     if not walk_target or walk_target.map ~= map then
@@ -1046,7 +1383,9 @@ events.create_move:set(function(cmd)
     end
 
     if walk_toward(cmd, me, origin, walk_target.pos) then
-        ease_aim(cmd, walk_target.angles, tick_dt())
+        walk_target.aim = ease_aim(cmd, walk_target.angles, walk_target.aim)
+    else
+        walk_target.aim = nil
     end
 end)
 
@@ -1059,6 +1398,7 @@ end)
 --   throw  jump if the lineup jumps, and let go of the click(s) in the same tick
 --   tail   keep the keys a moment so the throw leaves with the speed it was lined up with, then hand back
 
+local APPROACH_MAX = 15 -- seconds allowed to reach and line up; obstacles can make a spot unreachable
 local PIN_MAX = 3     -- the pin never came out (no grenade drawn?): give up
 local TAIL = 0.3      -- seconds the run-up keys stay held after the throw
 local JUMP_HOLD = 0.1 -- seconds jump stays held
@@ -1089,13 +1429,18 @@ end
 local run_was_down = false
 
 events.create_move:set(function(cmd)
-    local key = enabled:get() and throw_key:get() and engine.is_in_game()
+    local is_enabled = enabled:get()
+    if not is_enabled then rethrow = false end
+    local key = is_enabled and throw_key:get() and engine.is_in_game()
     local pressed = key and not run_was_down -- starts on the press, never mid-hold
     run_was_down = key
 
     -- letting go cancels while walking and aiming; once the pin is out the throw finishes (letting go of the
     -- click would throw it anyway)
-    if run and not run.from_menu and not key and (run.phase == "walk" or run.phase == "aim") then run = nil end
+    if run and (run.phase == "walk" or run.phase == "aim")
+            and (not is_enabled or (not run.from_menu and not key)) then
+        run = nil
+    end
     local me = entities.local_player()
     if not me or not me:alive() or not engine.is_in_game() then
         run = nil
@@ -1103,11 +1448,16 @@ events.create_move:set(function(cmd)
     end
 
     if not run then
+        if not is_enabled then return end
         local spot, from_menu = nil, rethrow
         local holding = held_grenade(me)
         if rethrow then -- the draft, once more ("Throw again")
             rethrow, spot = false, draft
             if not spot then return end
+            if spot.map ~= engine.get_level_name_short() then
+                client.notify("Grenade helper", "Draft is from another map.", "warning")
+                return
+            end
             if holding ~= spot.grenade then
                 client.notify("Grenade helper", "Take out the " .. spot.grenade .. " to throw it again.", "warning")
                 return
@@ -1124,10 +1474,30 @@ events.create_move:set(function(cmd)
                 return
             end
         end
-        run = { spot = spot, states = parse_states(spot.throw), phase = "walk", t = 0, from_menu = from_menu }
+        local states = parse_states(spot.throw)
+        local conflict = throw_conflict(states) or keys_conflict(spot.keys or 0)
+        if conflict then
+            client.notify("Grenade helper", "Invalid lineup: " .. conflict, "warning")
+            return
+        end
+        run = { spot = spot, states = states, phase = "walk", t = 0, from_menu = from_menu,
+            map = engine.get_level_name_short(), approach_start = globals.realtime() }
         last_aim_time = nil
+        walk_target = nil
     end
 
+    if run.map ~= engine.get_level_name_short() then
+        stop_run("Map changed, auto throw stopped.")
+        return
+    end
+    if (run.phase == "walk" or run.phase == "aim") and globals.realtime() - run.approach_start > APPROACH_MAX then
+        stop_run("Couldn't reach or aim at the lineup, auto throw stopped.")
+        return
+    end
+    if (run.phase == "walk" or run.phase == "aim") and held_grenade(me) ~= run.spot.grenade then
+        stop_run("Grenade changed, auto throw stopped.")
+        return
+    end
     local spot, states = run.spot, run.states
     local dt = tick_dt()
     local exact = vector(spot.angles.x, spot.angles.y, 0)
@@ -1160,13 +1530,14 @@ events.create_move:set(function(cmd)
     end
 
     if run.phase == "aim" then
-        if (spot.pos - origin):length2d() > 3 then
-            run.phase = "walk"
+        if (spot.pos - origin):length2d() > 3 or math.abs(spot.pos.z - origin.z) > POSITION_HEIGHT_TOLERANCE then
+            run.phase, run.aim = "walk", nil
             return
         end
         cmd:walk(0, 0)
-        ease_aim(cmd, exact, dt)
-        if angle_delta(cmd:get_viewangles(), exact) < 0.1 and me:velocity():length2d() < 1 then
+        local finished
+        run.aim, finished = ease_aim(cmd, exact, run.aim)
+        if finished and angle_delta(cmd:get_viewangles(), exact) < 0.1 and me:velocity():length2d() < 1 then
             run.phase, run.t = "pin", 0
         end
         return
@@ -1210,25 +1581,32 @@ end)
 
 local REC_JUMP_WINDOW = 0.25
 local REC_BUTTONS = { { "forward", 1 }, { "back", 2 }, { "move_left", 4 }, { "move_right", 8 } }
-local rec = { start_pos = nil, move_start = nil, clicks = nil, pending = nil }
+local rec = { start_pos = nil, move_start = nil, clicks = nil, pending = nil, map = nil }
+
+local function reset_recording()
+    rec.start_pos, rec.move_start, rec.clicks, rec.pending, rec.map = nil, nil, nil, nil, nil
+end
 
 local function rec_finish(p)
+    if draft then
+        client.notify("Grenade helper", "Previous draft kept. Add or Dismiss it before recording another throw.", "warning")
+        return
+    end
     local states = p.states
     if p.jump then states[#states + 1] = "Jump" end
     p.spot.throw = states_text(states)
     p.spot.map = engine.get_level_name_short()
-    local first = draft == nil
     draft = p.spot
-    if first then
-        client.notify("Grenade helper", "Throw recorded: Add or Dismiss it in the menu.", "info")
-    end
+    client.notify("Grenade helper", "Throw recorded: Add or Dismiss it in the menu.", "info")
 end
 
 function add_draft()
     if not draft then return end
-    local spot = draft
-    draft = nil
-    add_spot(spot)
+    if draft.map ~= engine.get_level_name_short() then
+        client.notify("Grenade helper", "Draft is from another map.", "warning")
+        return
+    end
+    if add_spot(draft) then draft = nil end
 end
 
 function dismiss_draft()
@@ -1237,6 +1615,10 @@ end
 
 function goto_draft()
     if not draft or not engine.is_in_game() then return end
+    if draft.map ~= engine.get_level_name_short() then
+        client.notify("Grenade helper", "Draft is from another map.", "warning")
+        return
+    end
     local pos, angles = draft.pos, draft.angles
     local command = string.format("setpos %.3f %.3f %.3f; setang %.3f %.3f 0", pos.x, pos.y, pos.z, angles.x, angles.y)
     if not engine.execute(command) then
@@ -1247,10 +1629,7 @@ end
 -- the draft on the map: a ring where the throw started, a card over it and the point it aimed at
 events.render:set(function()
     if not draft or not enabled:get() or not engine.is_in_game() then return end
-    if draft.map ~= engine.get_level_name_short() then
-        draft = nil
-        return
-    end
+    if draft.map ~= engine.get_level_name_short() then return end
     local col = color(255, 255, 255, 220)
     ground_ring(draft.pos, 10, col, 1.5, 25)
 
@@ -1274,15 +1653,20 @@ end)
 
 events.create_move:set(function(cmd)
     if not enabled:get() or not record:get() or run or not engine.is_in_game() then
-        rec.clicks, rec.pending = nil, nil
+        reset_recording()
         return
     end
     local me = entities.local_player()
     if not me or not me:alive() then
-        rec.clicks, rec.pending, rec.move_start = nil, nil, nil
+        reset_recording()
         return
     end
 
+    local map = engine.get_level_name_short()
+    if rec.map ~= map then
+        reset_recording()
+        rec.map = map
+    end
     local now, origin = globals.realtime(), me:origin()
     local jump = cmd:has_button("jump")
 
