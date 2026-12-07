@@ -42,8 +42,8 @@ class UpdateTests(unittest.TestCase):
             }
         ''')
         self.response = self.lua.table_from
-        self.new_source = SOURCE.replace('-- @version: 1.0.2', '-- @version: 1.0.3', 1).replace(
-            'local UPDATE_VERSION = "1.0.2"', 'local UPDATE_VERSION = "1.0.3"', 1)
+        self.new_source = SOURCE.replace('-- @version: 1.0.3', '-- @version: 1.0.4', 1).replace(
+            'local UPDATE_VERSION = "1.0.3"', 'local UPDATE_VERSION = "1.0.4"', 1)
 
     def test_version_comparison(self):
         newer = self.api['newer']
@@ -56,8 +56,8 @@ class UpdateTests(unittest.TestCase):
     def test_automatic_check_reports_start_and_up_to_date(self):
         self.api['check'](False)
         self.assertIn('Checking for updates', self.api['notification']())
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.2'}))
-        self.assertIn('installed 1.0.2, latest 1.0.2', self.api['notification']())
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.3'}))
+        self.assertIn('installed 1.0.3, latest 1.0.3', self.api['notification']())
 
     def test_automatic_check_reports_http_error(self):
         self.api['check'](False)
@@ -69,7 +69,7 @@ class UpdateTests(unittest.TestCase):
         self.api['check'](True)
         self.api['check'](True)
         self.assertEqual(self.api['request_count'](), 1)
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.3\n'}))
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.4\n'}))
         self.assertEqual(self.api['request_count'](), 2)
         self.assertIn('found; downloading', self.api['notification']())
         self.api['respond'](2, self.response({'ok': True, 'status': 200, 'body': self.new_source}))
@@ -80,7 +80,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_bad_response_and_modified_script_do_not_replace(self):
         self.api['check'](True)
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.3'}))
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.4'}))
         self.path.write_text(SOURCE + '\n-- edited while downloading\n')
         self.api['respond'](2, self.response({'ok': True, 'status': 200, 'body': self.new_source}))
         self.assertFalse(self.api['installed']())
@@ -89,17 +89,17 @@ class UpdateTests(unittest.TestCase):
 
     def test_invalid_code_and_unexpected_version_rejected(self):
         original = self.path.read_text()
-        wrong = self.api['install'](self.new_source, '1.0.4', original)
+        wrong = self.api['install'](self.new_source, '1.0.5', original)
         self.assertFalse(wrong[0])
-        invalid = '-- @name: Grenade Helper\n-- @version: 1.0.3\n' + ('-- pad\n' * 20) + 'not lua !'
-        result = self.api['install'](invalid, '1.0.3', original)
+        invalid = '-- @name: Grenade Helper\n-- @version: 1.0.4\n' + ('-- pad\n' * 20) + 'not lua !'
+        result = self.api['install'](invalid, '1.0.4', original)
         self.assertFalse(result[0])
         self.assertEqual(self.path.read_text(), original)
 
     def test_disabled_auto_stops_download(self):
         self.api['check'](False)
         self.api['deny_auto']()
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.3'}))
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.4'}))
         self.assertEqual(self.api['request_count'](), 1)
         self.assertFalse(self.api['pending']())
         self.assertEqual(self.path.read_text(), SOURCE)
@@ -110,7 +110,7 @@ class UpdateTests(unittest.TestCase):
                 if from == TEST_PATH .. '.update.tmp' then return nil, 'failure' end
                 return rename(from, to)
             end''')
-        result = self.api['install'](self.new_source, '1.0.3', SOURCE)
+        result = self.api['install'](self.new_source, '1.0.4', SOURCE)
         self.assertFalse(result[0])
         self.assertEqual(self.path.read_text(), SOURCE)
 

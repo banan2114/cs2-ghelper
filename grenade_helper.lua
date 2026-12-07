@@ -1,5 +1,5 @@
 -- @name: Grenade Helper
--- @version: 1.0.2
+-- @version: 1.0.3
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -26,6 +26,8 @@ local spot_color = display:color("Spot", color(140, 120, 255))
 local ready_color = display:color("Lined up", color(90, 230, 120))
 
 local keys_group = ui.group("Keys", 1)
+local humanizer = keys_group:switch("Humanizer", true)
+humanizer:tooltip("Smooth, slightly curved aim movement. When off, aiming is instant.")
 local throw_key = keys_group:hotkey("Auto throw")
 throw_key:tooltip("Press it with a grenade out: walks onto the nearest lineup, aims, pulls the pin, runs up, jumps and throws by itself. Letting go before the pin is out cancels.")
 local walk_key = keys_group:hotkey("Walk to lineup")
@@ -95,7 +97,7 @@ end):visible(function() return selected ~= nil and #aimed_here > 1 end)
 -- The script manager loads files from this directory. Change this path if it is installed elsewhere.
 local auto_update
 -- >>> updater core
-local UPDATE_VERSION = "1.0.2"
+local UPDATE_VERSION = "1.0.3"
 local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
 local UPDATE_BASE = "https://github.com/banan2114/cs2-ghelper/raw/refs/heads/main/"
 local UPDATE_INTERVAL = 6 * 60 * 60
@@ -1294,15 +1296,14 @@ local function tick_dt()
     return math.min(math.max(dt, 0.001), 0.05)
 end
 
--- Cubic Bezier in angular space: P0=P1=start and P2=P3=target.
--- The zero tangents at both ends give a smooth start and stop without overshoot.
+-- Smooth the Bezier parameter so the angular path starts and stops gently.
 local function bezier_progress(t)
     return 3 * (1 - t) * t * t + t * t * t
 end
 
 local function ease_aim(cmd, target, state)
     local now, setting = globals.realtime(), smoothing:get()
-    if setting <= 0 then
+    if not humanizer:get() or setting <= 0 then
         cmd:set_viewangles(vector(target.x, wrap_angle(target.y), 0))
         return nil, true
     end
@@ -1315,9 +1316,18 @@ local function ease_aim(cmd, target, state)
         local d_pitch, d_yaw = target.x - current.x, wrap_angle(target.y - current.y)
         local distance = math.sqrt(d_pitch * d_pitch + d_yaw * d_yaw)
         local strength = math.min(math.max(setting / 100, 0), 1)
-        local max_speed = 240 - 160 * strength -- degrees per second at the curve's fastest point
-        local duration = 0.12 + 0.4 * strength + 1.5 * distance / max_speed
+        local max_speed = 240 - 160 * strength
+        -- Both middle control points share a small perpendicular offset. Limit
+        -- it near vertical pitch limits and for small corrections.
+        local pitch_room = math.max(0, 89 - math.max(math.abs(current.x), math.abs(target.x)))
+        local bend = math.min(distance * 0.02, 1.2, pitch_room)
+        local direction = wrap_angle(target.y + current.y) < 0 and -1 or 1
+        local pitch_bend = distance > 0 and -d_yaw / distance * bend * direction or 0
+        local yaw_bend = distance > 0 and d_pitch / distance * bend * direction or 0
+        local path_bound = math.sqrt(distance * distance + 9 * bend * bend)
+        local duration = 0.12 + 0.4 * strength + 1.5 * path_bound / max_speed
         state = { start_pitch = current.x, start_yaw = current.y, pitch_delta = d_pitch, yaw_delta = d_yaw,
+            pitch_bend = pitch_bend, yaw_bend = yaw_bend,
             target_pitch = target.x, target_yaw = target.y, setting = setting, last_time = now,
             duration = duration, elapsed = 0 }
     end
@@ -1327,8 +1337,11 @@ local function ease_aim(cmd, target, state)
     state.last_time = now
     local t = math.min(state.elapsed / state.duration, 1)
     local progress = bezier_progress(t)
-    local angle = vector(state.start_pitch + state.pitch_delta * progress,
-        wrap_angle(state.start_yaw + state.yaw_delta * progress), 0)
+    -- P1 and P2 lie on the start-to-target line plus the same perpendicular
+    -- offset; smoothstep(progress) makes the curve's endpoint velocity zero.
+    local arc = 3 * (1 - progress) * progress
+    local angle = vector(state.start_pitch + state.pitch_delta * progress + state.pitch_bend * arc,
+        wrap_angle(state.start_yaw + state.yaw_delta * progress + state.yaw_bend * arc), 0)
     if t >= 1 then angle = vector(target.x, wrap_angle(target.y), 0) end
     cmd:set_viewangles(angle)
     return state, t >= 1
