@@ -1,5 +1,5 @@
 -- @name: Grenade Helper
--- @version: 1.0.1
+-- @version: 1.0.2
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -95,7 +95,7 @@ end):visible(function() return selected ~= nil and #aimed_here > 1 end)
 -- The script manager loads files from this directory. Change this path if it is installed elsewhere.
 local auto_update
 -- >>> updater core
-local UPDATE_VERSION = "1.0.1"
+local UPDATE_VERSION = "1.0.2"
 local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
 local UPDATE_BASE = "https://github.com/banan2114/cs2-ghelper/raw/refs/heads/main/"
 local UPDATE_INTERVAL = 6 * 60 * 60
@@ -176,12 +176,20 @@ local function update_install(body, expected, original)
 end
 
 local function update_check(manual)
-    if update_pending or update_installed then return end
-    update_last = globals.realtime()
-    if not http or type(http.get) ~= "function" then
-        if manual then client.notify("Grenade helper", "HTTP API unavailable.", "warning") end
+    if update_pending then
+        if manual then client.notify("Grenade helper", "Update check is already in progress.", "info") end
         return
     end
+    if update_installed then
+        if manual then client.notify("Grenade helper", "Update installed; reload the script to apply it.", "info") end
+        return
+    end
+    update_last = globals.realtime()
+    if not http or type(http.get) ~= "function" then
+        client.notify("Grenade helper", "Update check failed: HTTP API unavailable.", "warning")
+        return
+    end
+    client.notify("Grenade helper", "Checking for updates (installed " .. UPDATE_VERSION .. ").", "info")
     update_pending = true
     local function failure(message)
         update_pending = false
@@ -198,7 +206,8 @@ local function update_check(manual)
         if not version or not update_version(version) then failure("invalid version file."); return end
         if not update_is_newer(version, UPDATE_VERSION) then
             update_pending = false
-            if manual then client.notify("Grenade helper", "No newer version found.", "info") end
+            client.notify("Grenade helper", "Update check complete: installed " .. UPDATE_VERSION
+                .. ", latest " .. version .. ".", "info")
             return
         end
         local original = update_read(UPDATE_PATH)
@@ -206,6 +215,7 @@ local function update_check(manual)
             failure("installed script missing or modified; check " .. UPDATE_PATH .. ".")
             return
         end
+        client.notify("Grenade helper", "Update " .. version .. " found; downloading.", "info")
         local download_id, download_error = http.get(UPDATE_BASE .. "grenade_helper.lua", function(download)
             if not allowed() then update_pending = false; return end
             if not download or not download.ok or download.status ~= 200 then
