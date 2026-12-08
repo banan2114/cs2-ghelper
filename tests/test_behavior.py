@@ -161,11 +161,11 @@ class BehaviorTests(unittest.TestCase):
         self.assertEqual(run(), 'aimed')
 
     def test_delete_requires_confirmation_and_rolls_back_failure(self):
-        code = SOURCE.split('function delete_selected()', 1)[1].split('\n-- ---- rendering', 1)[0]
+        code = SOURCE.split('function delete_selected()', 1)[1].split('\n-- ---- search, exchange', 1)[0]
         run = self.lua.execute("""
             local selected = {name="a"}
             local spots = {selected}
-            local pending_delete, spots_version, ok = nil, 0, false
+            local pending_delete, undo_record, spots_version, ok = nil, nil, 0, false
             local client = {notify=function() end}
             local function save_spots() return ok end
             local function delete_selected()
@@ -178,7 +178,7 @@ class BehaviorTests(unittest.TestCase):
                 if #spots ~= 1 or not selected or pending_delete then return false end
                 ok = true; pending_delete = selected
                 delete_selected()
-                return #spots == 0 and selected == nil
+                return #spots == 0 and selected == nil and undo_record and undo_record.spot.name == "a"
             end
         """)
         self.assertTrue(run())
