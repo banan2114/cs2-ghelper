@@ -1,5 +1,5 @@
 -- @name: Grenade Helper
--- @version: 1.0.8
+-- @version: 1.0.9
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -101,7 +101,7 @@ end):visible(function() return selected ~= nil and #aimed_here > 1 end)
 -- The script manager loads files from this directory. Change this path if it is installed elsewhere.
 local auto_update
 -- >>> updater core
-local UPDATE_VERSION = "1.0.8"
+local UPDATE_VERSION = "1.0.9"
 local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
 -- Use the final raw host: github.com redirects strip query parameters.
 local UPDATE_BASE = "https://raw.githubusercontent.com/banan2114/cs2-ghelper/refs/heads/main/"
@@ -408,13 +408,34 @@ local spots_version = 0
 -- ({ length u16 | bytes }: maps, grenades, states, positions, each once) | the spots:
 --   map u16 | grenade u16 | throw u16 | position u16 | keys u8 | move time u16 (ms) | x y z i32 (units * 100)
 --   | pitch yaw i32 (degrees * 1000) | name length u16 | name bytes          (33 bytes + the name)
--- Versions 1 and 2 (no move keys / time, and for 1 no position) are still read and written back as 3.
+-- Version 4 adds CRC-32/IEEE u32 little endian over all preceding bytes (including magic and version).
+-- Versions 1-3 remain readable; the next successful save writes version 4.
 
 -- >>> storage core
-local FORMAT_MAGIC, FORMAT_VERSION = "GHSP", 3
+local FORMAT_MAGIC, FORMAT_VERSION = "GHSP", 4
 local byte, char, sub, floor, concat = string.byte, string.char, string.sub, math.floor, table.concat
 local unpack = table.unpack or unpack
 local buf = {}
+
+-- CRC-32/IEEE: polynomial 0xEDB88320, initial/final XOR 0xFFFFFFFF.
+local crc32 = (function()
+    local table_crc = {}
+    for i = 0, 255 do
+        local c = i
+        for _ = 1, 8 do
+            if bit.band(c, 1) ~= 0 then c = bit.bxor(bit.rshift(c, 1), 0xEDB88320)
+            else c = bit.rshift(c, 1) end
+        end
+        table_crc[i] = c
+    end
+    return function(data, length)
+        local c = 0xFFFFFFFF
+        for i = 1, length do
+            c = bit.bxor(bit.rshift(c, 8), table_crc[bit.band(bit.bxor(c, byte(data, i)), 0xFF)])
+        end
+        return bit.bxor(c, 0xFFFFFFFF) % 4294967296
+    end
+end)()
 
 local function put_i32(at, value, scale)
     if value ~= value then value = 0 end
@@ -466,7 +487,10 @@ local function encode_spots(list)
     for _, text in ipairs(names) do
         head[#head + 1] = char(#text % 256, floor(#text / 256)) .. text
     end
-    return concat(head) .. concat(records)
+    local body = concat(head) .. concat(records)
+    local checksum = crc32(body, #body)
+    return body .. char(checksum % 256, floor(checksum / 256) % 256,
+        floor(checksum / 65536) % 256, floor(checksum / 16777216) % 256)
 end
 
 local function decode_spots(data)
@@ -474,6 +498,13 @@ local function decode_spots(data)
     if size < 11 or sub(data, 1, 4) ~= FORMAT_MAGIC then return nil, "not a grenade spots file" end
     local version = byte(data, 5)
     if version < 1 or version > FORMAT_VERSION then return nil, "unsupported version " .. version end
+    if version >= 4 then
+        if size < 15 then return nil, "missing checksum" end
+        size = size - 4
+        local c0, c1, c2, c3 = byte(data, size + 1, size + 4)
+        local expected = c0 + c1 * 256 + c2 * 65536 + c3 * 16777216
+        if crc32(data, size) ~= expected then return nil, "checksum mismatch" end
+    end
 
     local string_count = byte(data, 6) + byte(data, 7) * 256
     local c0, c1, c2, c3 = byte(data, 8, 11)
@@ -523,6 +554,7 @@ local function decode_spots(data)
         }
         pos = name_end + 1
     end
+    if pos ~= size + 1 then return nil, "unexpected trailing data" end
     return list
 end
 
