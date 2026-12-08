@@ -7,7 +7,7 @@ from lupa.luajit21 import LuaRuntime
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / 'grenade_helper.lua').read_text()
-BLOCK = SOURCE.split('-- ---- search, exchange and undo', 1)[1].split('    local library = ui.group', 1)[0]
+BLOCK = SOURCE.split('-- ---- exchange and undo', 1)[1].split('    local library = ui.group', 1)[0]
 BLOCK = BLOCK.replace('local exchange_path = "C:/spectral/scripts/grenade_lineups_export.txt"', 'local exchange_path = TEST_PATH')
 
 
@@ -98,60 +98,6 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(self.api['count'](), 1)
         self.assertIn('already exists', self.api['notice']())
 
-
-class SearchTests(unittest.TestCase):
-    def test_search_map_filter_pagination_and_selection(self):
-        lua = LuaRuntime(unpack_returned_tuples=True)
-        code = SOURCE.split('    local results, page, rows, last_refresh = {}, 1, {}, nil', 1)[1].split(
-            '    library:button("Export selected",', 1)[0]
-        api = lua.execute('''
-            local spots, selected, pending_delete = {}, nil, nil
-            local function spot(name, grenade, map) return {name=name, grenade=grenade, map=map, position='A'} end
-            for i=1, 8 do spots[#spots+1]=spot('Smoke ' .. i,'Smoke','de_a') end
-            spots[#spots+1]=spot('Flash B','Flash','de_a')
-            spots[#spots+1]=spot('Smoke other','Smoke','de_b')
-            local engine = {is_in_game=function() return true end, get_level_name_short=function() return 'de_a' end}
-            local function exchange_line(s) return s.name end
-            local function load_edit_fields() end
-            local function control(v)
-                local c={v=v}
-                function c:get() return self.v end
-                function c:set(x) self.v=x end
-                function c:visible(fn) self.show=fn; return self end
-                function c:on_change(fn) self.callback=fn end
-                return c
-            end
-            local query, grenade_filter = control(''), control('All')
-            local buttons={}
-            local library={
-                input=function(_,name) return control('') end,
-                button=function(_,name,fn) local c=control(); c.click=fn; buttons[name]=c; return c end,
-            }
-            local results, page, rows, last_refresh = {}, 1, {}, nil
-        ''' + code + '''
-            return {
-                refresh=refresh, query=function(v) query:set(v); query.callback() end,
-                grenade=function(v) grenade_filter:set(v); grenade_filter.callback() end,
-                count=function() return #results end, page=function() return page end,
-                row=function(i) return rows[i]:get() end,
-                click=function(name) buttons[name].click() end,
-                selection=function() return selected and selected.name end,
-            }
-        ''')
-        api['refresh']()
-        self.assertEqual(api['count'](), 9)
-        api['click']('Next results')
-        self.assertEqual(api['page'](), 2)
-        api['grenade']('Flash')
-        self.assertEqual(api['page'](), 1)
-        self.assertEqual(api['count'](), 1)
-        self.assertIn('Flash B', api['row'](1))
-        api['click']('Select result 1')
-        self.assertEqual(api['selection'](), 'Flash B')
-        api['grenade']('All')
-        api['query']('SMOKE 4')
-        self.assertEqual(api['count'](), 1)
-        self.assertIn('Smoke 4', api['row'](1))
 
 
 if __name__ == '__main__':
