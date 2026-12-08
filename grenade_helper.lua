@@ -1,5 +1,5 @@
 -- @name: Grenade Helper
--- @version: 1.0.6
+-- @version: 1.0.7
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -101,9 +101,10 @@ end):visible(function() return selected ~= nil and #aimed_here > 1 end)
 -- The script manager loads files from this directory. Change this path if it is installed elsewhere.
 local auto_update
 -- >>> updater core
-local UPDATE_VERSION = "1.0.6"
+local UPDATE_VERSION = "1.0.7"
 local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
-local UPDATE_BASE = "https://github.com/banan2114/cs2-ghelper/raw/refs/heads/main/"
+-- Use the final raw host: github.com redirects strip query parameters.
+local UPDATE_BASE = "https://raw.githubusercontent.com/banan2114/cs2-ghelper/refs/heads/main/"
 local UPDATE_INTERVAL = 6 * 60 * 60
 local UPDATE_MAX_SIZE = 256 * 1024
 local update_pending, update_installed, update_last = false, false, nil
@@ -218,6 +219,9 @@ local function update_check(manual)
     client.notify("Grenade helper", "Checking for updates (installed " .. UPDATE_VERSION .. ").", "info")
     update_generation = update_generation + 1
     local generation = update_generation
+    -- Distinct URLs avoid stale WinHTTP/proxy responses after a new release.
+    local cache_key = tostring(os.time()) .. "-" .. tostring(math.floor(now * 1000)) .. "-" .. tostring(generation)
+    local function update_url(file) return UPDATE_BASE .. file .. "?check=" .. cache_key end
     update_pending, update_phase, update_phase_start = true, "version check", now
     local function current(phase)
         if update_generation == generation then update_expire(globals.realtime()) end
@@ -231,7 +235,7 @@ local function update_check(manual)
         client.notify("Grenade helper", "Update: " .. message, "warning")
     end
     local function allowed() return manual or auto_update:get() end
-    local id, err = http.get(UPDATE_BASE .. "version.txt", function(response)
+    local id, err = http.get(update_url("version.txt"), function(response)
         if not current("version check") then return end
         if not allowed() then clear(); return end
         if not response or not response.ok or response.status ~= 200 then
@@ -253,7 +257,7 @@ local function update_check(manual)
         end
         client.notify("Grenade helper", "Update " .. version .. " found; downloading.", "info")
         update_phase, update_phase_start = "script download", globals.realtime()
-        local download_id, download_error = http.get(UPDATE_BASE .. "grenade_helper.lua", function(download)
+        local download_id, download_error = http.get(update_url("grenade_helper.lua"), function(download)
             if not current("script download") then return end
             if not allowed() then clear(); return end
             if not download or not download.ok or download.status ~= 200 then
