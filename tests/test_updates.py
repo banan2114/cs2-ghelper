@@ -44,8 +44,8 @@ class UpdateTests(unittest.TestCase):
             }
         ''')
         self.response = self.lua.table_from
-        self.new_source = SOURCE.replace('-- @version: 1.0.4', '-- @version: 1.0.5', 1).replace(
-            'local UPDATE_VERSION = "1.0.4"', 'local UPDATE_VERSION = "1.0.5"', 1)
+        self.new_source = SOURCE.replace('-- @version: 1.0.5', '-- @version: 1.0.6', 1).replace(
+            'local UPDATE_VERSION = "1.0.5"', 'local UPDATE_VERSION = "1.0.6"', 1)
 
     def test_version_comparison(self):
         newer = self.api['newer']
@@ -58,8 +58,8 @@ class UpdateTests(unittest.TestCase):
     def test_automatic_check_reports_start_and_up_to_date(self):
         self.api['check'](False)
         self.assertIn('Checking for updates', self.api['notification']())
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.4'}))
-        self.assertIn('installed 1.0.4, latest 1.0.4', self.api['notification']())
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.5'}))
+        self.assertIn('installed 1.0.5, latest 1.0.5', self.api['notification']())
 
     def test_automatic_check_reports_http_error(self):
         self.api['check'](False)
@@ -71,7 +71,7 @@ class UpdateTests(unittest.TestCase):
         self.api['check'](True)
         self.api['check'](True)
         self.assertEqual(self.api['request_count'](), 1)
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.5\n'}))
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.6\n'}))
         self.assertEqual(self.api['request_count'](), 2)
         self.assertIn('found; downloading', self.api['notification']())
         self.api['respond'](2, self.response({'ok': True, 'status': 200, 'body': self.new_source}))
@@ -88,17 +88,17 @@ class UpdateTests(unittest.TestCase):
         self.api['check'](True)
         self.assertTrue(self.api['pending']())
         self.assertEqual(self.api['request_count'](), 2)
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.5'}))
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.6'}))
         self.assertEqual(self.api['request_count'](), 2)
         self.assertTrue(self.api['pending']())
-        self.api['respond'](2, self.response({'ok': True, 'status': 200, 'body': '1.0.5'}))
+        self.api['respond'](2, self.response({'ok': True, 'status': 200, 'body': '1.0.6'}))
         self.assertEqual(self.api['request_count'](), 3)
         self.api['respond'](3, self.response({'ok': True, 'status': 200, 'body': self.new_source}))
         self.assertTrue(self.api['installed']())
 
     def test_download_timeout_and_late_callback(self):
         self.api['check'](True)
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.5'}))
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.6'}))
         self.api['advance'](31)
         self.assertIn('script download timed out', self.api['notification']())
         self.api['respond'](2, self.response({'ok': True, 'status': 200, 'body': self.new_source}))
@@ -115,7 +115,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_bad_response_and_modified_script_do_not_replace(self):
         self.api['check'](True)
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.5'}))
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.6'}))
         self.path.write_text(SOURCE + '\n-- edited while downloading\n')
         self.api['respond'](2, self.response({'ok': True, 'status': 200, 'body': self.new_source}))
         self.assertFalse(self.api['installed']())
@@ -124,17 +124,17 @@ class UpdateTests(unittest.TestCase):
 
     def test_invalid_code_and_unexpected_version_rejected(self):
         original = self.path.read_text()
-        wrong = self.api['install'](self.new_source, '1.0.6', original)
+        wrong = self.api['install'](self.new_source, '1.0.7', original)
         self.assertFalse(wrong[0])
-        invalid = '-- @name: Grenade Helper\n-- @version: 1.0.5\n' + ('-- pad\n' * 20) + 'not lua !'
-        result = self.api['install'](invalid, '1.0.5', original)
+        invalid = '-- @name: Grenade Helper\n-- @version: 1.0.6\n' + ('-- pad\n' * 20) + 'not lua !'
+        result = self.api['install'](invalid, '1.0.6', original)
         self.assertFalse(result[0])
         self.assertEqual(self.path.read_text(), original)
 
     def test_disabled_auto_stops_download(self):
         self.api['check'](False)
         self.api['deny_auto']()
-        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.5'}))
+        self.api['respond'](1, self.response({'ok': True, 'status': 200, 'body': '1.0.6'}))
         self.assertEqual(self.api['request_count'](), 1)
         self.assertFalse(self.api['pending']())
         self.assertEqual(self.path.read_text(), SOURCE)
@@ -145,7 +145,7 @@ class UpdateTests(unittest.TestCase):
                 if from == TEST_PATH .. '.update.tmp' then return nil, 'failure' end
                 return rename(from, to)
             end''')
-        result = self.api['install'](self.new_source, '1.0.5', SOURCE)
+        result = self.api['install'](self.new_source, '1.0.6', SOURCE)
         self.assertFalse(result[0])
         self.assertEqual(self.path.read_text(), SOURCE)
 

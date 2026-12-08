@@ -1,5 +1,5 @@
 -- @name: Grenade Helper
--- @version: 1.0.4
+-- @version: 1.0.5
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -27,7 +27,10 @@ local ready_color = display:color("Lined up", color(90, 230, 120))
 
 local keys_group = ui.group("Keys", 1)
 local humanizer = keys_group:switch("Humanizer", true)
-humanizer:tooltip("Smooth, slightly curved aim movement. When off, aiming is instant.")
+humanizer:tooltip("Curved aim movement. Moving the view during aiming cancels assistance; after the pin is pulled, the throw finishes.")
+local curve_strength = keys_group:slider_int("Aim curve", 0, 100, 60, "%d%%")
+curve_strength:tooltip("0 = straight path. Higher values increase the curve.")
+curve_strength:visible(function() return humanizer:get() end)
 local throw_key = keys_group:hotkey("Auto throw")
 throw_key:tooltip("Press it with a grenade out: walks onto the nearest lineup, aims, pulls the pin, runs up, jumps and throws by itself. Letting go before the pin is out cancels.")
 local walk_key = keys_group:hotkey("Walk to lineup")
@@ -97,7 +100,7 @@ end):visible(function() return selected ~= nil and #aimed_here > 1 end)
 -- The script manager loads files from this directory. Change this path if it is installed elsewhere.
 local auto_update
 -- >>> updater core
-local UPDATE_VERSION = "1.0.4"
+local UPDATE_VERSION = "1.0.5"
 local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
 local UPDATE_BASE = "https://github.com/banan2114/cs2-ghelper/raw/refs/heads/main/"
 local UPDATE_INTERVAL = 6 * 60 * 60
@@ -1338,7 +1341,7 @@ local function bezier_progress(t)
 end
 
 local function ease_aim(cmd, target, state)
-    local now, setting = globals.realtime(), smoothing:get()
+    local now, setting, curve = globals.realtime(), smoothing:get(), curve_strength:get()
     if not humanizer:get() or setting <= 0 then
         cmd:set_viewangles(vector(target.x, wrap_angle(target.y), 0))
         return nil, true
@@ -1347,7 +1350,7 @@ local function ease_aim(cmd, target, state)
     -- The input command can lag behind the angle set on the previous tick.
     -- Restart only for a new target/setting, not for a mismatch with that input.
     if not state or state.target_pitch ~= target.x or wrap_angle(state.target_yaw - target.y) ~= 0
-            or state.setting ~= setting or now < state.last_time then
+            or state.setting ~= setting or state.curve ~= curve or now < state.last_time then
         local current = cmd:get_viewangles()
         local d_pitch, d_yaw = target.x - current.x, wrap_angle(target.y - current.y)
         local distance = math.sqrt(d_pitch * d_pitch + d_yaw * d_yaw)
@@ -1356,7 +1359,8 @@ local function ease_aim(cmd, target, state)
         -- Both middle control points share a small perpendicular offset. Limit
         -- it near vertical pitch limits and for small corrections.
         local pitch_room = math.max(0, 89 - math.max(math.abs(current.x), math.abs(target.x)))
-        local bend = math.min(distance * 0.02, 1.2, pitch_room)
+        local curve_scale = math.max(0, math.min(curve / 100, 1))
+        local bend = math.min(distance * 0.12 * curve_scale, 10 * curve_scale, pitch_room)
         local direction = wrap_angle(target.y + current.y) < 0 and -1 or 1
         local pitch_bend = distance > 0 and -d_yaw / distance * bend * direction or 0
         local yaw_bend = distance > 0 and d_pitch / distance * bend * direction or 0
@@ -1364,8 +1368,17 @@ local function ease_aim(cmd, target, state)
         local duration = 0.12 + 0.4 * strength + 1.5 * path_bound / max_speed
         state = { start_pitch = current.x, start_yaw = current.y, pitch_delta = d_pitch, yaw_delta = d_yaw,
             pitch_bend = pitch_bend, yaw_bend = yaw_bend,
-            target_pitch = target.x, target_yaw = target.y, setting = setting, last_time = now,
-            duration = duration, elapsed = 0 }
+            target_pitch = target.x, target_yaw = target.y, setting = setting, curve = curve, last_time = now,
+            duration = duration, elapsed = 0, history = { vector(current.x, current.y, 0) }, history_index = 1 }
+    else
+        -- Commands may contain a delayed view. Compare against a short history,
+        -- not only the last output, before treating a deviation as manual input.
+        local current = cmd:get_viewangles()
+        local nearest = angle_delta(current, vector(state.start_pitch, state.start_yaw, 0))
+        for _, previous in ipairs(state.history) do
+            nearest = math.min(nearest, angle_delta(current, previous))
+        end
+        if nearest > 3 then return state, false, true end
     end
     -- A hitch must not skip a large part of the curve and snap the view.
     local dt = math.min(math.max(now - state.last_time, 0), 0.05)
@@ -1380,7 +1393,9 @@ local function ease_aim(cmd, target, state)
         wrap_angle(state.start_yaw + state.yaw_delta * progress + state.yaw_bend * arc), 0)
     if t >= 1 then angle = vector(target.x, wrap_angle(target.y), 0) end
     cmd:set_viewangles(angle)
-    return state, t >= 1
+    state.history[state.history_index] = vector(angle.x, angle.y, 0)
+    state.history_index = state.history_index % 12 + 1
+    return state, t >= 1, false
 end
 
 -- Choose by actual lineup position, not the representative position of its group.
@@ -1444,8 +1459,14 @@ events.create_move:set(function(cmd)
         if not walk_target then return end
     end
 
+    if walk_target.aim_cancelled then return end
     if walk_toward(cmd, me, origin, walk_target.pos) then
-        walk_target.aim = ease_aim(cmd, walk_target.angles, walk_target.aim)
+        local finished, interrupted
+        walk_target.aim, finished, interrupted = ease_aim(cmd, walk_target.angles, walk_target.aim)
+        if interrupted then
+            walk_target.aim_cancelled = true
+            client.notify("Grenade helper", "Aim cancelled by manual view movement. Release the key to retry.", "info")
+        end
     elseif (walk_target.pos - origin):length2d() > 3
             or math.abs(walk_target.pos.z - origin.z) > POSITION_HEIGHT_TOLERANCE then
         walk_target.aim = nil
@@ -1598,8 +1619,12 @@ events.create_move:set(function(cmd)
             return
         end
         cmd:walk(0, 0)
-        local finished
-        run.aim, finished = ease_aim(cmd, exact, run.aim)
+        local finished, interrupted
+        run.aim, finished, interrupted = ease_aim(cmd, exact, run.aim)
+        if interrupted then
+            stop_run("Aim cancelled by manual view movement.")
+            return
+        end
         if finished and angle_delta(cmd:get_viewangles(), exact) < 0.1 and me:velocity():length2d() < 1 then
             run.phase, run.t = "pin", 0
         end
