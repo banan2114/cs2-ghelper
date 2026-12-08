@@ -43,7 +43,7 @@ class StartupTests(unittest.TestCase):
                 function e:set(fn) self.callbacks[#self.callbacks+1]=fn end
                 return e
             end
-            events = {render=event(), create_move=event()}
+            events = {render=event(), create_move=event(), unload=event()}
             render = {font=function() return 'font' end}
             engine = {is_in_game=function() return false end}
             entities = {local_player=function() return nil end}

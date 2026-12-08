@@ -161,7 +161,7 @@ class BehaviorTests(unittest.TestCase):
         self.assertEqual(run(), 'aimed')
 
     def test_delete_requires_confirmation_and_rolls_back_failure(self):
-        code = SOURCE.split('function delete_selected()', 1)[1].split('\n-- ---- search, exchange', 1)[0]
+        code = SOURCE.split('function delete_selected()', 1)[1].split('\n-- ---- exchange and undo', 1)[0]
         run = self.lua.execute("""
             local selected = {name="a"}
             local spots = {selected}
@@ -179,6 +179,65 @@ class BehaviorTests(unittest.TestCase):
                 ok = true; pending_delete = selected
                 delete_selected()
                 return #spots == 0 and selected == nil and undo_record and undo_record.spot.name == "a"
+            end
+        """)
+        self.assertTrue(run())
+
+    def test_recording_ignores_click_release_after_grenade_change(self):
+        section = SOURCE.split('-- ---- recording throws', 1)[1]
+        callback = section.split('events.create_move:set(function(cmd)', 1)[1].split('\nevents.render:set', 1)[0]
+        run = self.lua.execute("""
+            local rec = {start_pos=nil, move_start=nil, clicks=nil, pending=nil, map=nil}
+            local function reset_recording() rec.start_pos=nil; rec.move_start=nil; rec.clicks=nil; rec.pending=nil; rec.map=nil end
+            local grenade, buttons = 'Smoke', {}
+            local function held_grenade() return grenade end
+            local function rec_finish() end
+            local REC_BUTTONS = {{'forward',1},{'back',2},{'move_left',4},{'move_right',8}}
+            local REC_JUMP_WINDOW = .25
+            local run = nil
+            local enabled={get=function() return true end}
+            local record={get=function() return true end}
+            local engine={is_in_game=function() return true end, get_level_name_short=function() return 'map' end}
+            local me={alive=function() return true end, origin=function() return {} end}
+            local entities={local_player=function() return me end}
+            local globals={realtime=function() return 1 end}
+            local cmd={has_button=function(_,name) return buttons[name] or false end,
+                get_viewangles=function() return {x=1,y=2} end}
+            local function vector(x,y,z) return {x=x,y=y,z=z} end
+            local events={create_move={}}
+            function events.create_move:set(fn) self.fn=fn end
+            events.create_move:set(function(cmd)
+        """ + callback + """
+            return function()
+                buttons.attack=true; events.create_move.fn(cmd)
+                grenade='Flash'; buttons.attack=false; events.create_move.fn(cmd)
+                if rec.pending ~= nil then return false end
+                buttons.attack=true; events.create_move.fn(cmd)
+                buttons.attack=false; events.create_move.fn(cmd)
+                return rec.pending ~= nil and rec.pending.spot.grenade == 'Flash'
+            end
+        """)
+        self.assertTrue(run())
+
+    def test_pending_edits_flush_on_normal_unload(self):
+        callbacks = SOURCE.split('events.render:set(function()\n    if save_at and globals.realtime() >= save_at', 1)[1].split('\nfunction delete_selected()', 1)[0]
+        run = self.lua.execute("""
+            local save_at, now, saves = 5, 0, 0
+            local globals = {realtime=function() return now end}
+            local function save_spots() saves=saves+1 end
+            local events={render={}, unload={}}
+            function events.render:set(fn) self.fn=fn end
+            function events.unload:set(fn) self.fn=fn end
+            events.render:set(function()
+                if save_at and globals.realtime() >= save_at
+        """ + callbacks + """
+            return function()
+                events.render.fn()
+                if saves ~= 0 then return false end
+                events.unload.fn()
+                if saves ~= 1 or save_at ~= nil then return false end
+                events.unload.fn()
+                return saves == 1
             end
         """)
         self.assertTrue(run())

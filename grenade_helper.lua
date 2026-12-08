@@ -1,5 +1,5 @@
 -- @name: Grenade Helper
--- @version: 1.0.7
+-- @version: 1.0.8
 -- @author: claude
 -- Saved grenade lineups per map: where to stand, where to aim, how to throw. Auto throw does the whole throw:
 -- walks onto the spot, aims, pulls the pin, runs up, jumps and lets go.
@@ -101,7 +101,7 @@ end):visible(function() return selected ~= nil and #aimed_here > 1 end)
 -- The script manager loads files from this directory. Change this path if it is installed elsewhere.
 local auto_update
 -- >>> updater core
-local UPDATE_VERSION = "1.0.7"
+local UPDATE_VERSION = "1.0.8"
 local UPDATE_PATH = "C:/metamod/scripts/grenade_helper.lua"
 -- Use the final raw host: github.com redirects strip query parameters.
 local UPDATE_BASE = "https://raw.githubusercontent.com/banan2114/cs2-ghelper/refs/heads/main/"
@@ -152,10 +152,12 @@ local function update_install(body, expected, original)
     if not chunk then return false, "Downloaded script is invalid: " .. tostring(err) end
     if update_read(UPDATE_PATH) ~= original then return false, "Installed script changed during download." end
     local temp, backup = UPDATE_PATH .. ".update.tmp", UPDATE_PATH .. ".update.bak"
-    local existing = io.open(temp, "rb")
+    local existing, temp_error, temp_code = io.open(temp, "rb")
     if existing then
         existing:close()
         return false, "An update temporary file already exists; inspect it before retrying."
+    elseif temp_code ~= 2 then
+        return false, "Cannot check update temporary file: " .. tostring(temp_error)
     end
     local file = io.open(temp, "wb")
     if not file then return false, "Cannot write " .. temp end
@@ -882,6 +884,14 @@ events.render:set(function()
     end
 end)
 
+-- A normal unload can happen before the typing debounce expires.
+events.unload:set(function()
+    if save_at then
+        save_at = nil
+        save_spots()
+    end
+end)
+
 function delete_selected()
     if not selected or pending_delete ~= selected then return end
     local target = selected
@@ -902,7 +912,7 @@ function delete_selected()
     end
 end
 
--- ---- search, exchange and undo ----------------------------------------------------------------
+-- ---- exchange and undo ----------------------------------------------------------------
 do
     local exchange_path = "C:/spectral/scripts/grenade_lineups_export.txt"
     local EXCHANGE_HEADER, EXCHANGE_LIMIT, EXCHANGE_MAX_ROWS = "GH-LINEUPS-1", 1024 * 1024, 1000
@@ -1072,77 +1082,10 @@ do
     end
 
     local library = ui.group("Lineup library", 2)
-    local query = library:input("Search", "")
-    query:tooltip("Searches names and positions on the current map.")
-    local grenade_filter = library:combo("Grenade filter", { "All", "Smoke", "Flash", "HE", "Molotov", "Decoy" }, "All")
-    library:text("Result fields are display-only. Select a row to edit or export it.")
-    local results, page, rows, last_refresh = {}, 1, {}, nil
-    local status = library:input("Results / page", "")
-    local PAGE_SIZE = 6
-    local function refresh()
-        local map = engine.is_in_game() and engine.get_level_name_short() or nil
-        local text = (query:get() or ""):lower()
-        local grenade = grenade_filter:get()
-        local found = {}
-        for _, spot in ipairs(spots) do
-            if spot.map == map and (grenade == "All" or grenade == spot.grenade)
-                    and (text == "" or spot.name:lower():find(text, 1, true)
-                        or (spot.position or ""):lower():find(text, 1, true)) then
-                found[#found + 1] = spot
-            end
-        end
-        table.sort(found, function(a, b)
-            local an, bn = a.name:lower(), b.name:lower()
-            if an ~= bn then return an < bn end
-            if a.grenade ~= b.grenade then return a.grenade < b.grenade end
-            return exchange_line(a) < exchange_line(b)
-        end)
-        results = found
-        local pages = math.max(1, math.ceil(#results / PAGE_SIZE))
-        page = math.min(math.max(page, 1), pages)
-        local status_text = string.format("%d results | page %d/%d", #results, page, pages)
-        if status:get() ~= status_text then status:set(status_text) end
-        for i = 1, PAGE_SIZE do
-            local spot = results[(page - 1) * PAGE_SIZE + i]
-            local label = spot and (spot.name .. " | " .. spot.grenade .. ((spot.position and spot.position ~= "") and " | " .. spot.position or "")) or ""
-            if rows[i]:get() ~= label then rows[i]:set(label) end
-        end
-    end
-    for i = 1, PAGE_SIZE do
-        local row = i
-        rows[row] = library:input("Result " .. row, "")
-            :visible(function() return results[(page - 1) * PAGE_SIZE + row] ~= nil end)
-        library:button("Select result " .. row, function()
-            local spot = results[(page - 1) * PAGE_SIZE + row]
-            if spot then
-                for _, current in ipairs(spots) do
-                    if current == spot and engine.is_in_game() and spot.map == engine.get_level_name_short() then
-                        selected, pending_delete = spot, nil
-                        load_edit_fields()
-                        return
-                    end
-                end
-                refresh()
-            end
-        end):visible(function() return results[(page - 1) * PAGE_SIZE + row] ~= nil end)
-    end
-    query:on_change(function() page = 1; refresh() end)
-    grenade_filter:on_change(function() page = 1; refresh() end)
-    library:button("Previous results", function() page = math.max(1, page - 1); refresh() end)
-        :visible(function() return page > 1 end)
-    library:button("Next results", function() page = page + 1; refresh() end)
-        :visible(function() return page * PAGE_SIZE < #results end)
     library:button("Export selected", export_selected):visible(function() return selected ~= nil end)
     library:button("Import file", import_lineups)
     library:button("Undo last deletion", undo_delete):visible(function() return undo_record ~= nil end)
-    events.render:set(function()
-        if not ui.is_open() then last_refresh = nil; return end
-        local now = globals.realtime()
-        if not last_refresh or now - last_refresh >= 0.5 then
-            last_refresh = now
-            refresh()
-        end
-    end)
+
 end
 
 -- ---- rendering & fonts (Pixel Font configuration) -------------------------------------------
@@ -2029,13 +1972,13 @@ events.create_move:set(function(cmd)
     local grenade = held_grenade(me)
     local a1, a2 = cmd:has_button("attack"), cmd:has_button("attack2")
     if grenade and (a1 or a2) then
-        rec.clicks = rec.clicks or {}
+        if not rec.clicks or rec.clicks.grenade ~= grenade then rec.clicks = { grenade = grenade } end
         rec.clicks.a1, rec.clicks.a2 = rec.clicks.a1 or a1, rec.clicks.a2 or a2
         return
     end
     local clicks = rec.clicks
     rec.clicks = nil
-    if not clicks or not grenade or rec.pending then return end
+    if not clicks or not grenade or clicks.grenade ~= grenade or rec.pending then return end
 
     -- let go of the click with a grenade out: that's the throw
     local angles = cmd:get_viewangles()
