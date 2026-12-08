@@ -3,6 +3,7 @@ import pathlib
 import struct
 import tempfile
 import unittest
+import zlib
 
 from lupa.luajit21 import LuaRuntime
 
@@ -15,7 +16,7 @@ class StorageTests(unittest.TestCase):
     def setUp(self):
         # Binary strings must not be decoded as UTF-8 by the Python bridge.
         self.lua = LuaRuntime(encoding=None)
-        self.lua.execute(b'function vector(x,y,z) return {x=x,y=y,z=z} end')
+        self.lua.execute(b'bit=require("bit"); function vector(x,y,z) return {x=x,y=y,z=z} end')
         self.api = self.lua.execute((CORE + '\nreturn {encode=encode_spots, decode=decode_spots, text=decode_text}').encode())
 
     def record(self):
@@ -32,6 +33,68 @@ class StorageTests(unittest.TestCase):
         self.assertAlmostEqual(spot[b'pos'][b'x'], -123.45)
         self.assertAlmostEqual(spot[b'angles'][b'y'], 179.999)
         self.assertEqual(encoded, self.api[b'encode'](decoded))
+
+    def test_crc32_matches_standard_and_covers_all_bytes(self):
+        encoded = self.api[b'encode'](self.record())
+        self.assertEqual(encoded[4], 4)
+        self.assertEqual(struct.unpack('<I', encoded[-4:])[0], zlib.crc32(encoded[:-4]))
+        for index in range(len(encoded)):
+            data = bytearray(encoded)
+            data[index] ^= 1
+            result, reason = self.api[b'decode'](bytes(data))
+            self.assertIsNone(result, index)
+            self.assertTrue(reason)
+        # A corrupted version byte must not turn the checksum into ignored trailing data.
+        downgraded = encoded[:4] + b'\x03' + encoded[5:]
+        result, reason = self.api[b'decode'](downgraded)
+        self.assertIsNone(result)
+        self.assertTrue(reason)
+
+    def test_empty_database_and_reject_trailing_bytes(self):
+        encoded = self.api[b'encode'](self.lua.table())
+        self.assertEqual(struct.unpack('<I', encoded[-4:])[0], zlib.crc32(encoded[:-4]))
+        self.assertEqual(len(self.api[b'decode'](encoded)), 0)
+        body = encoded[:-4] + b'unexpected'
+        corrected_crc = body + struct.pack('<I', zlib.crc32(body))
+        result, reason = self.api[b'decode'](corrected_crc)
+        self.assertIsNone(result)
+        self.assertEqual(reason, b'unexpected trailing data')
+
+    def test_shipped_v3_database_migrates_on_save_with_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'spots.bin'
+            original = (pathlib.Path(__file__).resolve().parents[1] / 'grenade_spots.bin').read_bytes()
+            self.assertEqual(original[4], 3)
+            path.write_bytes(original)
+            self.lua.globals()[b'spots_file'] = str(path).encode()
+            self.lua.globals()[b'legacy_file'] = str(path.with_suffix('.txt')).encode()
+            self.lua.execute(b'client = {notify=function(...) end}; spots = {}; spots_version = 0')
+            api = self.lua.execute((CORE + '\nlocal function read_file(path)' + IO +
+                                    '\nreturn {save=save_spots, load=load_spots, count=function() return #spots end}').encode())
+            api[b'load']()
+            count = api[b'count']()
+            self.assertGreater(count, 0)
+            self.assertTrue(api[b'save']())
+            migrated = path.read_bytes()
+            self.assertEqual(migrated[4], 4)
+            self.assertEqual(len(self.api[b'decode'](migrated)), count)
+            self.assertEqual(pathlib.Path(str(path) + '.bak').read_bytes(), original)
+
+    def test_checksum_failure_blocks_save_and_preserves_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / 'spots.bin'
+            corrupt = bytearray(self.api[b'encode'](self.record()))
+            corrupt[-5] ^= 1
+            path.write_bytes(corrupt)
+            self.lua.globals()[b'spots_file'] = str(path).encode()
+            self.lua.globals()[b'legacy_file'] = str(path.with_suffix('.txt')).encode()
+            self.lua.execute(b'client = {notify=function(...) end}; spots = {}; spots_version = 0')
+            api = self.lua.execute((CORE + '\nlocal function read_file(path)' + IO +
+                                    '\nreturn {save=save_spots, load=load_spots}').encode())
+            api[b'load']()
+            self.assertFalse(api[b'save']())
+            self.assertEqual(path.read_bytes(), bytes(corrupt))
+            self.assertEqual(pathlib.Path(str(path) + '.corrupt').read_bytes(), bytes(corrupt))
 
     def test_legacy_binary_versions(self):
         strings = [b'de_test', b'Smoke', b'Jump', b'A']
@@ -52,7 +115,7 @@ class StorageTests(unittest.TestCase):
 
     def test_corrupt_and_truncated_data(self):
         encoded = self.api[b'encode'](self.record())
-        for data in (b'', b'nope', encoded[:-1], b'GHSP\x04' + encoded[5:]):
+        for data in (b'', b'nope', encoded[:-1], b'GHSP\x05' + encoded[5:]):
             result, reason = self.api[b'decode'](data)
             self.assertIsNone(result)
             self.assertTrue(reason)
